@@ -209,16 +209,21 @@ const getBaseAreaConfig = async () => {
 // constant on purpose (see systemSettings model comment on the admin side)
 // — it's a unit definition Booking.jsx's date pickers already hardcode
 // separately, not an adjustable price.
-// ── HOURLY rental ────────────────────────────────────────────────
-// The customer picks a NUMBER OF HOURS (durationType "Hourly") and pays per hour instead of per day:
-//   rental = round(price of a 22-hour block / 22 x hours)   (so 22 hours still costs exactly the car's "22 Hours" price)
-// Hours are billed rounded UP to the next whole hour, with a minimum of MIN_HOURLY_HOURS. A "day" is then only what
-// the DRIVER'S fee is counted in: every started 24 hours = 1 day.
-const HOURLY_DURATION    = "Hourly";
-const HOURLY_BASIS_HOURS = 22;   // the car's "22 Hours" price spread over its 22 hours = the hourly rate
-const MIN_HOURLY_HOURS   = 12;
-const hourlyRentalFee = (pricePerBlock, billedHours) =>
-  Math.round((Number(pricePerBlock) || 0) * Math.max(0, Number(billedHours) || 0) / HOURLY_BASIS_HOURS);
+// ── Rental fee by HOURS ───────────────────────────────────────────
+// The rental is priced by the hours actually booked (start -> end, rounded UP to a whole hour) from the car's two prices:
+//   1 to 12 hours     -> the car's "12 Hours" price
+//   22 hours or more  -> the car's "22 Hours" price spread over 22 hours (price / 22) x the hours
+//   13 to 21 hours    -> the "22 Hours" price (the booking page only gives 12, or 22 and up)
+// e.g. 1,999 and 2,999: 5 h = 1,999 | 12 h = 1,999 | 22 h = 2,999 | 24 h = 3,272 | 48 h = 6,543.
+const rentalFeeForHours = (hours, price12, price22) => {
+  const h   = Math.ceil((Number(hours) || 0) - 1e-9);
+  const p12 = Number(price12) || 0;
+  const p22 = Number(price22) || 0;
+  if (h <= 0) return 0;
+  if (h <= 12) return p12 > 0 ? p12 : Math.round((p22 * 12) / 22);   // no 12-hour price: 12 hours at the 22-hour rate
+  if (h < 22)  return p22 > 0 ? p22 : Math.round((p12 * h) / 12);
+  return p22 > 0 ? Math.round((p22 * h) / 22) : Math.round((p12 * h) / 12);
+};
 
 const calcBillableDays = (startDateTime, endDateTime, durationType) => {
   if (!startDateTime || !endDateTime) return { days: 0, diffHrs: 0 };
@@ -228,11 +233,6 @@ const calcBillableDays = (startDateTime, endDateTime, durationType) => {
 
   const diffHrs = (endDT - startDT) / 3600000;
   if (diffHrs <= 0) return { days: 0, diffHrs: 0 };
-
-  if (durationType === HOURLY_DURATION) {
-    const billedHours = Math.ceil(diffHrs - 1e-9);
-    return { days: Math.max(1, Math.ceil(billedHours / 24)), diffHrs, billedHours };
-  }
 
   const days = durationType === "22 Hours"
     ? Math.max(1, Math.ceil((diffHrs + 2) / 24))
@@ -334,15 +334,14 @@ const computePenaltyCheckoutFees = (items = [], fallbackPercent = 0, threshold =
 //
 // ASYNC — awaits getSystemSettings() internally (cached, see above) to pull
 // every fee amount from the admin-panel-controlled systemSettings doc.
-const computeBookingFees = async ({ pricePerDay, startDateTime, endDateTime, durationType, destination, destinationCity, destinationProvince, destinationCounty, pickupCity, pickupProvince, pickupCounty, extraDestinations, driveType }) => {
+const computeBookingFees = async ({ pricePerDay, price12, price22, startDateTime, endDateTime, durationType, destination, destinationCity, destinationProvince, destinationCounty, pickupCity, pickupProvince, pickupCounty, extraDestinations, driveType }) => {
   const settings = await getSystemSettings();
   // Without Driver (self-drive) can go anywhere, so the base-area check only applies to With Driver.
   // Self-drive bookings never get the outside-area flags or an extra fee; only number coding is checked.
   const areaFlags = driveType === "chauffeur"
     ? computeAreaFlags({ destination, destinationCity, destinationProvince, destinationCounty, pickupCity, pickupProvince, pickupCounty, extraDestinations }, settings.baseAreaKeywords)
     : { pickupOutside: false, destinationOutside: false, outsideArea: false, outsideDestinationIds: [] };
-  const { days, diffHrs, billedHours = 0 } = calcBillableDays(startDateTime, endDateTime, durationType);
-  const isHourly = durationType === HOURLY_DURATION;
+  const { days, diffHrs } = calcBillableDays(startDateTime, endDateTime, durationType);
 
   // No valid date range selected yet — nothing should be charged at all,
   // not even the "flat" fees (service/gateway/driver's), since those used
@@ -352,8 +351,11 @@ const computeBookingFees = async ({ pricePerDay, startDateTime, endDateTime, dur
     return { ...areaFlags, driversFeeBaseArea: Number(settings.driversFeeBaseArea) || 0, driversFeeOutsideArea: Number(settings.driversFeeOutsideArea) || 0, days: 0, diffHrs: 0, rentalFee: 0, extraFee: 0, driversFee: 0, serviceFee: 0, gatewayFee: 0, gatewayFeeBase: 0, serviceFeeRate: pct(settings.serviceFeePercent), gatewayFeeRate: pct(settings.gatewayFeePercent), securityDeposit: 0, grandTotal: 0 };
   }
 
-  // Hourly: pricePerDay is the price of a 22-hour block and the rental is that rate x the billed hours.
-  const rentalFee = isHourly ? hourlyRentalFee(pricePerDay, billedHours) : days * (Number(pricePerDay) || 0);
+  // Priced by the hours booked (see rentalFeeForHours). A car whose two prices could not be read falls back to the old
+  // per-day price.
+  const rentalFee = (Number(price12) > 0 || Number(price22) > 0)
+    ? rentalFeeForHours(diffHrs, price12, price22)
+    : days * (Number(pricePerDay) || 0);
 
   // ONE outside-area surcharge, charged once (pickup OR any destination outside): it is the higher driver's fee
   // below. There is no separate extra fee any more; extraFee stays in the result (always 0) so stored payments,
@@ -378,9 +380,6 @@ const computeBookingFees = async ({ pricePerDay, startDateTime, endDateTime, dur
 
   return {
     days, diffHrs, rentalFee, extraFee, driversFee, driversFeePerDay,
-    // Hourly rentals: the hours billed and the rate per hour (shown on the booking page)
-    billedHours: isHourly ? billedHours : 0,
-    pricePerHour: isHourly ? Math.round((Number(pricePerDay) || 0) / HOURLY_BASIS_HOURS * 100) / 100 : 0,
     // Where the "outside the base area" charge came from — the booking page uses
     // these to say WHICH location is outside (pickup and/or destination).
     ...areaFlags,
@@ -439,7 +438,7 @@ const derivePaymentStatus = (payment) => {
 };
 
 module.exports = {
-  HOURLY_DURATION, HOURLY_BASIS_HOURS, MIN_HOURLY_HOURS, hourlyRentalFee,
+  rentalFeeForHours,
   isBaseArea,
   isOutsideByPin,
   computeAreaFlags,
@@ -458,4 +457,5 @@ module.exports = {
   derivePaymentStatus,
   getSystemSettings,
   SETTINGS_DEFAULTS,
+  
 };
