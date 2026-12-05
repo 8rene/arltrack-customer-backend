@@ -255,8 +255,10 @@ const calcBillableDays = (startDateTime, endDateTime, durationType) => {
   const diffHrs = (endDT - startDT) / 3600000;
   if (diffHrs <= 0) return { days: 0, diffHrs: 0 };
 
+  // "22 Hours" is booked by the HOURS picked (22 or more, return = pickup + hours), so a day is every started 24 hours:
+  // 22 h = 1 day, 24 h = 1 day, 25 h = 2 days, 48 h = 2 days. (The old date-based rule, ceil((hours + 2) / 24), is gone.)
   const days = durationType === "22 Hours"
-    ? Math.max(1, Math.ceil((diffHrs + 2) / 24))
+    ? Math.max(1, Math.ceil(Math.ceil(diffHrs - 1e-9) / 24))
     : Math.max(1, Math.ceil(diffHrs / 25));
   return { days, diffHrs };
 };
