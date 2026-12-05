@@ -210,17 +210,19 @@ const getBaseAreaConfig = async () => {
 // — it's a unit definition Booking.jsx's date pickers already hardcode
 // separately, not an adjustable price.
 // ── Rental fee by HOURS ───────────────────────────────────────────
-// The rental is priced by the hours actually booked (start -> end, rounded UP to a whole hour) from the car's two prices:
-//   1 to 12 hours     -> the car's "12 Hours" price
-//   22 hours or more  -> the car's "22 Hours" price spread over 22 hours (price / 22) x the hours
-//   13 to 21 hours    -> the "22 Hours" price (the booking page only gives 12, or 22 and up)
-// e.g. 1,999 and 2,999: 5 h = 1,999 | 12 h = 1,999 | 22 h = 2,999 | 24 h = 3,272 | 48 h = 6,543.
+// The rental is priced by the hours actually booked (start -> end, rounded UP to a whole hour) from the car's two prices.
+// The customer still picks "12 Hours" or "22 Hours"; the PRICE follows the hours, not a flat package:
+//   1 to 12 hours     -> the car's "12 Hours" price spread over 12 hours (price12 / 12) x the hours
+//   22 hours or more  -> the car's "22 Hours" price spread over 22 hours (price22 / 22) x the hours
+//   13 to 21 hours    -> the "22 Hours" price (the booking page only gives 12 or fewer, or 22 and up)
+// e.g. 1,299 and 2,999: 6 h = 1,299 / 12 x 6 = 650 | 12 h = 1,299 | 22 h = 2,999 | 24 h = 3,272 | 48 h = 6,543.
+// Multiply first, divide last, round once to a whole peso (PayMongo amounts are whole pesos).
 const rentalFeeForHours = (hours, price12, price22) => {
   const h   = Math.ceil((Number(hours) || 0) - 1e-9);
   const p12 = Number(price12) || 0;
   const p22 = Number(price22) || 0;
   if (h <= 0) return 0;
-  if (h <= 12) return p12 > 0 ? p12 : Math.round((p22 * 12) / 22);   // no 12-hour price: 12 hours at the 22-hour rate
+  if (h <= 12) return p12 > 0 ? Math.round((p12 * h) / 12) : Math.round((p22 * h) / 22);   // no 12-hour price: use the 22-hour rate
   if (h < 22)  return p22 > 0 ? p22 : Math.round((p12 * h) / 12);
   return p22 > 0 ? Math.round((p22 * h) / 22) : Math.round((p12 * h) / 12);
 };
