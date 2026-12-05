@@ -209,23 +209,42 @@ const getBaseAreaConfig = async () => {
 // constant on purpose (see systemSettings model comment on the admin side)
 // — it's a unit definition Booking.jsx's date pickers already hardcode
 // separately, not an adjustable price.
-// ── Rental fee by HOURS ───────────────────────────────────────────
-// The rental is priced by the hours actually booked (start -> end, rounded UP to a whole hour) from the car's two prices.
-// The customer still picks "12 Hours" or "22 Hours"; the PRICE follows the hours, not a flat package:
-//   1 to 12 hours     -> the car's "12 Hours" price spread over 12 hours (price12 / 12) x the hours
-//   22 hours or more  -> the car's "22 Hours" price spread over 22 hours (price22 / 22) x the hours
-//   13 to 21 hours    -> the "22 Hours" price (the booking page only gives 12 or fewer, or 22 and up)
-// e.g. 1,299 and 2,999: 6 h = 1,299 / 12 x 6 = 650 | 12 h = 1,299 | 22 h = 2,999 | 24 h = 3,272 | 48 h = 6,543.
+// ── Rental fee by HOURS (tiers) ───────────────────────────────────────────
+// The rental is priced by the hours actually booked (start -> end, rounded UP to a whole hour). The car's prices are
+// TIERS: "12 Hours" and "22 Hours" are the TOP hour of a tier, and the price is what the rental costs at that last hour.
+// Each tier's hourly rate is what it ADDS over the tier below it:
+//   12 Hours  1,999                    rate = 1,999 / 12            = 166.58 /hr   (1 to 12 hours)
+//   22 Hours  2,999   (2,999 - 1,999) / (22 - 12) = 1,000 / 10      = 100 /hr      (13 to 22 hours)
+//   - First tier (nothing below it): hours x (price / tier hours)     5 h = 1,999 / 12 x 5 = 833
+//   - Inside a later tier: (price of the tier below) + (hours past it) x (this tier's rate)
+//                                                                     13 h = 1,999 + 1 x 100 = 2,099
+//   - The last hour of a tier is exactly its price                    12 h = 1,999 | 22 h = 2,999
+//   - Past the LAST tier: its price + extra hours x its rate          24 h = 2,999 + 2 x 100 = 3,199
 // Multiply first, divide last, round once to a whole peso (PayMongo amounts are whole pesos).
-const rentalFeeForHours = (hours, price12, price22) => {
-  const h   = Math.ceil((Number(hours) || 0) - 1e-9);
-  const p12 = Number(price12) || 0;
-  const p22 = Number(price22) || 0;
-  if (h <= 0) return 0;
-  if (h <= 12) return p12 > 0 ? Math.round((p12 * h) / 12) : Math.round((p22 * h) / 22);   // no 12-hour price: use the 22-hour rate
-  if (h < 22)  return p22 > 0 ? p22 : Math.round((p12 * h) / 12);
-  return p22 > 0 ? Math.round((p22 * h) / 22) : Math.round((p12 * h) / 12);
+// Same rule as quoteHourlyTiers() in the mobile app (customer_hourly_rates.dart).
+const quoteHourlyTiers = (tiers, hours) => {
+  const sorted = (tiers || [])
+    .map((t) => ({ hours: Number(t.hours) || 0, price: Number(t.price) || 0 }))
+    .filter((t) => t.hours > 0 && t.price > 0)
+    .sort((a, b) => a.hours - b.hours);
+  const l = [];
+  for (const t of sorted) if (!l.length || t.hours > l[l.length - 1].hours) l.push(t);   // one tier per hours value
+  const h = Math.ceil((Number(hours) || 0) - 1e-9);
+  if (!l.length || h <= 0) return 0;
+  let i = l.findIndex((t) => t.hours >= h);
+  const past = i < 0;
+  if (past) i = l.length - 1;
+  const t  = l[i];
+  const bh = i > 0 ? l[i - 1].hours : 0;
+  const bp = i > 0 ? l[i - 1].price : 0;
+  const span = Math.max(0, t.price - bp);                       // what this tier adds over the one below
+  if (past) return t.price + Math.round((span * (h - t.hours)) / (t.hours - bh));
+  if (h === t.hours) return t.price;
+  return bp + Math.round((span * (h - bh)) / (t.hours - bh));
 };
+
+const rentalFeeForHours = (hours, price12, price22) =>
+  quoteHourlyTiers([{ hours: 12, price: price12 }, { hours: 22, price: price22 }], hours);
 
 const calcBillableDays = (startDateTime, endDateTime, durationType) => {
   if (!startDateTime || !endDateTime) return { days: 0, diffHrs: 0 };
@@ -441,6 +460,7 @@ const derivePaymentStatus = (payment) => {
 
 module.exports = {
   rentalFeeForHours,
+  quoteHourlyTiers,
   isBaseArea,
   isOutsideByPin,
   computeAreaFlags,
